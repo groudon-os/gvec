@@ -343,7 +343,7 @@ def step_5_full_icon_corpus(work: Path) -> None:
     # If icons.gvp had no compressed kind=3 entries, also test a compressed pack explicitly
     if def_cnt == 0:
         comp_gvp = work / "icons_compressed.gvp"
-        run_cmd([sys.executable, str(ROOT / "user" / "gvec" / "tools" / "mkicons.py"), "--compress", "-o", str(comp_gvp)], check=True)
+        run_cmd([str(ROOT / "build" / "gvec-tool"), "pack", "--no-core", "--out", str(comp_gvp)], check=True)
         comp_entries = parse_gvp2_entries(comp_gvp)
         deflated = [name for name, kind, _, _ in comp_entries if kind == 3]
         assert len(deflated) > 0, "Expected compressed kind=3 entries in compressed GVP2 pack"

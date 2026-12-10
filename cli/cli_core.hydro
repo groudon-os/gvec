@@ -1,0 +1,1056 @@
+// user/gvec/cli/cli_core.hydro — Freestanding Dual-Arch CLI Logic for gvec-tool
+// Subcommands: pack, verify, validate, inspect, render
+// Compiled by: hydro compile -t portable -I . user/gvec/cli/cli_core.hydro -o user/gvec/cli/cli_core.asm
+
+import "std/gfx/blit.asm" as blit
+import "user/gvec/vector.asm" as vec
+import "user/gvec/pack/gvp2.hydro" as gvp2
+import "user/gvec/cli/host_io.asm" as io
+
+export struct CliBuffers
+    in_buf:      *u8
+    in_cap:      u64
+    out_buf:     *u8
+    out_cap:     u64
+    scratch_buf: *u8
+    scratch_cap: u64
+    pool_buf:    *u8
+    pool_cap:    u64
+end
+const assert(sizeof(CliBuffers) == 64)
+
+struct FolderLoadCtx
+    items:      *gvp2.IconInput
+    item_count: u32
+    max_items:  u32
+    pool:       *u8
+    pool_pos:   u64
+    pool_cap:   u64
+    names_tmp:  *u8
+    names_cap:  u64
+end
+
+region text
+
+    // ========================================================================
+    // String, Number & Formatted Output Helpers
+    // ========================================================================
+
+    function cstr_len(s: *const u8): u64
+        if s == nil then return 0 end
+        local n: u64 = 0
+        while s[n] ~= 0 do n += 1 end
+        return n
+    end
+
+    function cstr_eq(a: *const u8, b: *const u8): bool
+        if a == nil or b == nil then return false end
+        local i: u64 = 0
+        while true do
+            local ca: u8 = a[i]
+            local cb: u8 = b[i]
+            if ca ~= cb then return false end
+            if ca == 0 then return true end
+            i += 1
+        end
+        return false
+    end
+
+    function out_bytes(fd: u64, ptr: *const u8, len: u64)
+        if len > 0 then
+            io.write_fd(fd, ptr, len)
+        end
+    end
+
+    function out_cstr(fd: u64, s: *const u8)
+        out_bytes(fd, s, cstr_len(s))
+    end
+
+    function divmod10_u64(v: u64): (u64, u64)
+        local n: u64 = v
+        local q: u64 = 0
+        local r: u64 = 0
+        local i: u32 = 64
+        while i > 0 do
+            i -= 1
+            r = (r << 1) | ((n >> 63) & 1)
+            n = n << 1
+            q = q << 1
+            if r >= 10 then
+                r -= 10
+                q = q | 1
+            end
+        end
+        return q, r
+    end
+
+    function ns_to_ms(ns: u64): u64
+        local n: u64 = ns
+        local q: u64 = 0
+        local r: u64 = 0
+        local i: u32 = 64
+        while i > 0 do
+            i -= 1
+            r = (r << 1) | ((n >> 63) & 1)
+            n = n << 1
+            q = q << 1
+            if r >= 1000000 then
+                r -= 1000000
+                q = q | 1
+            end
+        end
+        return q
+    end
+
+    function fmt_u64_into(dst: *u8, v: u64): u64
+        local tmp: [32]u8
+        local pos: u64 = 32
+        local cur: u64 = v
+        if cur == 0 then
+            pos -= 1
+            tmp[pos] = 48
+        else
+            while cur > 0 do
+                local q, r = divmod10_u64(cur)
+                pos -= 1
+                tmp[pos] = (48 + r) as u8
+                cur = q
+            end
+        end
+        local len: u64 = 32 - pos
+        local i: u64 = 0
+        while i < len do
+            dst[i] = tmp[pos + i]
+            i += 1
+        end
+        return len
+    end
+
+    function out_u64(fd: u64, v: u64)
+        local buf: [32]u8
+        local n: u64 = fmt_u64_into(&buf[0], v)
+        out_bytes(fd, &buf[0], n)
+    end
+
+    function out_hex32(fd: u64, v: u32)
+        local hex: *const u8 = "0123456789ABCDEF"
+        local buf: [8]u8
+        local i: u32 = 0
+        while i < 8 do
+            local shift: u32 = (7 - i) * 4
+            local nib: u32 = (v >> shift) & 15
+            buf[i] = hex[nib]
+            i += 1
+        end
+        out_bytes(fd, &buf[0], 8)
+    end
+
+    function out_q16(fd: u64, v: i64)
+        local neg: bool = false
+        local uv: u64 = v as u64
+        if v < 0 then
+            neg = true
+            uv = (-v) as u64
+        end
+        if neg then out_cstr(fd, "-") end
+        local whole: u64 = uv >> 16
+        local frac_q16: u64 = uv & 0xFFFF
+        out_u64(fd, whole)
+        if frac_q16 ~= 0 then
+            // Format 3 decimal digits: (frac_q16 * 1000 + 32768) >> 16
+            local milli: u64 = (frac_q16 * 1000 + 32768) >> 16
+            if milli > 999 then milli = 999 end
+            out_cstr(fd, ".")
+            local d0, rem0 = divmod10_u64(milli)
+            local d1, rem1 = divmod10_u64(d0)
+            local dbuf: [3]u8
+            dbuf[0] = (48 + d1) as u8
+            dbuf[1] = (48 + rem1) as u8
+            dbuf[2] = (48 + rem0) as u8
+            out_bytes(fd, &dbuf[0], 3)
+        end
+    end
+
+    function parse_u64(s: *const u8): (u64, bool)
+        if s == nil or s[0] == 0 then return 0, false end
+        local val: u64 = 0
+        local i: u64 = 0
+        while s[i] ~= 0 do
+            local ch: u8 = s[i]
+            if ch < 48 or ch > 57 then return 0, false end
+            val = val * 10 + ((ch - 48) as u64)
+            if val > 0xFFFFFFFF then return 0, false end
+            i += 1
+        end
+        return val, true
+    end
+
+    function parse_hex_argb(s: *const u8): (u32, bool)
+        if s == nil or s[0] == 0 then return 0, false end
+        local i: u64 = 0
+        if s[0] == 35 then // '#'
+            i = 1
+        elseif s[0] == 48 and (s[1] == 120 or s[1] == 88) then // '0x' / '0X'
+            i = 2
+        end
+        local val: u32 = 0
+        local digits: u32 = 0
+        while s[i] ~= 0 do
+            local ch: u8 = s[i]
+            local d: u32 = 0
+            if ch >= 48 and ch <= 57 then
+                d = (ch - 48) as u32
+            elseif ch >= 65 and ch <= 70 then
+                d = (ch - 55) as u32
+            elseif ch >= 97 and ch <= 102 then
+                d = (ch - 87) as u32
+            else
+                return 0, false
+            end
+            val = (val << 4) | d
+            digits += 1
+            if digits > 8 then return 0, false end
+            i += 1
+        end
+        if digits == 6 then
+            val = val | 0xFF000000
+            return val, true
+        elseif digits == 8 then
+            return val, true
+        end
+        return 0, false
+    end
+
+    function gvp2_err_name(e: u64): *const u8
+        if e == gvp2.OK then return "OK" end
+        if e == gvp2.ERR_INVALID_ARG then return "ERR_INVALID_ARG" end
+        if e == gvp2.ERR_TRUNCATED then return "ERR_TRUNCATED" end
+        if e == gvp2.ERR_BAD_MAGIC then return "ERR_BAD_MAGIC" end
+        if e == gvp2.ERR_BAD_VERSION then return "ERR_BAD_VERSION" end
+        if e == gvp2.ERR_BAD_HEADER then return "ERR_BAD_HEADER" end
+        if e == gvp2.ERR_BAD_CRC then return "ERR_BAD_CRC" end
+        if e == gvp2.ERR_UNSORTED then return "ERR_UNSORTED" end
+        if e == gvp2.ERR_BAD_ENTRY then return "ERR_BAD_ENTRY" end
+        if e == gvp2.ERR_BAD_DEFLATE then return "ERR_BAD_DEFLATE" end
+        if e == gvp2.ERR_BAD_GVEC then return "ERR_BAD_GVEC" end
+        if e == gvp2.ERR_BAD_TOML then return "ERR_BAD_TOML" end
+        if e == gvp2.ERR_BAD_ALIAS then return "ERR_BAD_ALIAS" end
+        if e == gvp2.ERR_DUPLICATE_NAME then return "ERR_DUPLICATE_NAME" end
+        if e == gvp2.ERR_ALIAS_CYCLE then return "ERR_ALIAS_CYCLE" end
+        if e == gvp2.ERR_BUFFER_TOO_SMALL then return "ERR_BUFFER_TOO_SMALL" end
+        if e == gvp2.ERR_SCRATCH_TOO_SMALL then return "ERR_SCRATCH_TOO_SMALL" end
+        if e == gvp2.ERR_LIMIT then return "ERR_LIMIT" end
+        return "ERR_UNKNOWN"
+    end
+
+    function vec_err_name(e: u64): *const u8
+        if e == vec.ERR_OK then return "OK" end
+        if e == vec.ERR_SYNTAX then return "ERR_SYNTAX" end
+        if e == vec.ERR_UNSUPPORTED then return "ERR_UNSUPPORTED" end
+        if e == vec.ERR_RANGE then return "ERR_RANGE" end
+        if e == vec.ERR_LIMIT then return "ERR_LIMIT" end
+        if e == vec.ERR_UNBALANCED then return "ERR_UNBALANCED" end
+        if e == vec.ERR_INVALID_REF then return "ERR_INVALID_REF" end
+        if e == vec.ERR_NOT_FOUND then return "ERR_NOT_FOUND" end
+        if e == vec.ERR_OUT_OF_MEMORY then return "ERR_OUT_OF_MEMORY" end
+        if e == vec.ERR_BAD_ARG then return "ERR_BAD_ARG" end
+        return "ERR_UNKNOWN"
+    end
+
+    function ends_with_gvec(name: *const u8, len: u64): bool
+        if len <= 5 then return false end
+        return name[len - 5] == 46 and name[len - 4] == 103 and name[len - 3] == 118 and name[len - 2] == 101 and name[len - 1] == 99
+    end
+
+    function join_path(dst: *u8, cap: u64, a: *const u8, b: *const u8): bool
+        local alen: u64 = cstr_len(a)
+        local blen: u64 = cstr_len(b)
+        local need_slash: u64 = 1
+        if alen > 0 and a[alen - 1] == 47 then need_slash = 0 end
+        if alen + need_slash + blen + 1 > cap then return false end
+        gvp2.copy_bytes(dst, a, alen)
+        local pos: u64 = alen
+        if need_slash == 1 then
+            dst[pos] = 47
+            pos += 1
+        end
+        gvp2.copy_bytes(&dst[pos], b, blen)
+        dst[pos + blen] = 0
+        return true
+    end
+
+    function print_usage(fd: u64)
+        out_cstr(fd, "Usage: gvec-tool <command> [options]\n")
+        out_cstr(fd, "Commands:\n")
+        out_cstr(fd, "  pack     [--src DIR] [--aliases TOML | --no-aliases] [--out FULL.gvp] [--core-out CORE.gvp] [--no-core] [--threshold N]\n")
+        out_cstr(fd, "  verify   <pack.gvp> [<pack2.gvp> ...]\n")
+        out_cstr(fd, "  validate <file.gvec> [<file2.gvec> ...]\n")
+        out_cstr(fd, "  inspect  <file.gvec>\n")
+        out_cstr(fd, "  render   <file.gvec> -o <out.ppm> --size <N> [--width W] [--height H] [--time ms] [--frame idx] [--tint hex] [--stretch]\n")
+    end
+
+    // ========================================================================
+    // Directory Loader for Pack Command (symbolic/ and color/ subfolders)
+    // ========================================================================
+
+    function load_folder_icons(src_dir: *const u8, sub: *const u8, flag: u8, lctx: *FolderLoadCtx): i64
+        local folder: [512]u8
+        if not join_path(&folder[0], 512, src_dir, sub) then return -1 end
+        local nbytes: i64 = io.list_dir_entries(&folder[0], lctx.names_tmp, lctx.names_cap)
+        if nbytes == -2 then
+            // -ENOENT: optional subfolder missing is tolerated (0 icons loaded)
+            return 0
+        end
+        if nbytes < 0 then
+            // Permission, non-directory, I/O, or buffer overflow error must fail!
+            return nbytes
+        end
+
+        local pos: u64 = 0
+        local end_pos: u64 = nbytes as u64
+        local item_count: u32 = lctx.item_count
+        local pool_pos: u64 = lctx.pool_pos
+        local full_path: [768]u8
+
+        while pos < end_pos do
+            local fname: *const u8 = &lctx.names_tmp[pos]
+            local flen: u64 = cstr_len(fname)
+            pos += flen + 1
+
+            if ends_with_gvec(fname, flen) then
+                if item_count >= lctx.max_items then return -2 end
+                if not join_path(&full_path[0], 768, &folder[0], fname) then return -2 end
+
+                local stem_len: u64 = flen - 5
+                if pool_pos + stem_len + 1 > lctx.pool_cap then return -3 end
+                local name_dst: *u8 = &lctx.pool[pool_pos]
+                gvp2.copy_bytes(name_dst, fname, stem_len)
+                name_dst[stem_len] = 0
+                pool_pos += stem_len + 1
+                // Align payload start to 8 bytes
+                pool_pos = (pool_pos + 7) & (~(7 as u64))
+                if pool_pos >= lctx.pool_cap then return -3 end
+
+                local rem: u64 = lctx.pool_cap - pool_pos
+                local file_dst: *u8 = &lctx.pool[pool_pos]
+                local rlen: i64 = io.read_entire_file(&full_path[0], file_dst, rem)
+                if rlen <= 0 then
+                    out_cstr(2, "error: failed to read ")
+                    out_cstr(2, &full_path[0])
+                    out_cstr(2, "\n")
+                    return -4
+                end
+
+                lctx.items[item_count].name_ptr = name_dst
+                lctx.items[item_count].name_len = stem_len as u32
+                lctx.items[item_count].flags = flag
+                lctx.items[item_count].data_ptr = file_dst
+                lctx.items[item_count].data_len = rlen as u32
+                item_count += 1
+                pool_pos += rlen as u64
+                pool_pos = (pool_pos + 7) & (~(7 as u64))
+            end
+        end
+
+        lctx.item_count = item_count
+        lctx.pool_pos = pool_pos
+        return 0
+    end
+
+    // ========================================================================
+    // Subcommand: pack
+    // ========================================================================
+
+    function print_pack_stats(path: *const u8, st: *const gvp2.Gvp2Stats, elapsed_ns: u64)
+        out_cstr(1, "[GVP2] wrote ")
+        out_cstr(1, path)
+        out_cstr(1, " (")
+        out_u64(1, st.entry_count as u64)
+        out_cstr(1, " entries: ")
+        out_u64(1, st.symbolic_count as u64)
+        out_cstr(1, " symbolic + ")
+        out_u64(1, st.color_count as u64)
+        out_cstr(1, " color, unique_payloads=")
+        out_u64(1, st.unique_payloads as u64)
+        out_cstr(1, ", dedup_shared=")
+        out_u64(1, st.dedup_hits as u64)
+        out_cstr(1, ", compressed=")
+        out_u64(1, st.compressed_count as u64)
+        out_cstr(1, ", ")
+        out_u64(1, st.pack_bytes)
+        out_cstr(1, " B, crc32c=0x")
+        out_hex32(1, st.crc32c)
+        out_cstr(1, ", ")
+        out_u64(1, ns_to_ms(elapsed_ns))
+        out_cstr(1, " ms)\n")
+    end
+
+    function cmd_pack(argc: u64, argv: *const *const u8, bufs: *CliBuffers): u64
+        local src_dir: *const u8 = "assets/rayquaza/icons/src"
+        local aliases_path: *const u8 = "assets/rayquaza/icons/aliases.toml"
+        local full_out: *const u8 = "assets/rayquaza/icons/icons.gvp"
+        local core_out: *const u8 = "assets/rayquaza/icons/core_icons.gvp"
+        local build_core: bool = true
+        local has_src_flag: bool = false
+        local has_aliases_flag: bool = false
+        local no_aliases: bool = false
+        local threshold: u32 = gvp2.DEFAULT_COMPRESS_THRESHOLD
+
+        local i: u64 = 2
+        while i < argc do
+            local arg: *const u8 = argv[i]
+            if cstr_eq(arg, "--src") and i + 1 < argc then
+                i += 1
+                src_dir = argv[i]
+                has_src_flag = true
+            elseif cstr_eq(arg, "--aliases") and i + 1 < argc then
+                i += 1
+                aliases_path = argv[i]
+                has_aliases_flag = true
+                no_aliases = false
+            elseif cstr_eq(arg, "--no-aliases") then
+                no_aliases = true
+                has_aliases_flag = false
+            elseif (cstr_eq(arg, "--out") or cstr_eq(arg, "-o")) and i + 1 < argc then
+                i += 1
+                full_out = argv[i]
+            elseif cstr_eq(arg, "--core-out") and i + 1 < argc then
+                i += 1
+                core_out = argv[i]
+            elseif cstr_eq(arg, "--no-core") then
+                build_core = false
+            elseif cstr_eq(arg, "--threshold") and i + 1 < argc then
+                i += 1
+                local v, ok = parse_u64(argv[i])
+                if not ok then
+                    out_cstr(2, "error: invalid --threshold\n")
+                    return 2
+                end
+                threshold = v as u32
+            else
+                out_cstr(2, "error: unknown option: ")
+                out_cstr(2, arg)
+                out_cstr(2, "\n")
+                return 2
+            end
+            i += 1
+        end
+
+        // Layout inside in_buf:
+        //   [0 .. 512 KiB)    -> IconInput[MAX_ENTRIES] (16384 * 32 = 524,288 B)
+        //   [512 KiB .. 2 MiB) -> directory name listing scratch (1.5 MiB)
+        //   [2 MiB .. 4 MiB)   -> aliases.toml raw bytes (2 MiB)
+        local max_items: u32 = gvp2.MAX_ENTRIES
+        local items_bytes: u64 = (max_items as u64) * (sizeof(gvp2.IconInput) as u64)
+        local names_off: u64 = items_bytes
+        local names_cap: u64 = 1572864
+        local aliases_off: u64 = names_off + names_cap
+        local aliases_cap: u64 = 2097152
+        if aliases_off + aliases_cap > bufs.in_cap then
+            out_cstr(2, "error: internal buffer too small\n")
+            return 1
+        end
+
+        local items: *gvp2.IconInput = bufs.in_buf as *gvp2.IconInput
+        local names_tmp: *u8 = &bufs.in_buf[names_off]
+        local aliases_buf: *u8 = &bufs.in_buf[aliases_off]
+
+        local t_load0: u64 = io.clock_monotonic_ns()
+        local lctx: FolderLoadCtx = {
+            items = items,
+            item_count = 0,
+            max_items = max_items,
+            pool = bufs.pool_buf,
+            pool_pos = 0,
+            pool_cap = bufs.pool_cap,
+            names_tmp = names_tmp,
+            names_cap = names_cap,
+        }
+
+        if load_folder_icons(src_dir, "symbolic", gvp2.FLAG_SYMBOLIC, &lctx) < 0 then
+            out_cstr(2, "error: failed loading symbolic icons from ")
+            out_cstr(2, src_dir)
+            out_cstr(2, "\n")
+            return 1
+        end
+        if load_folder_icons(src_dir, "color", gvp2.FLAG_COLOR, &lctx) < 0 then
+            out_cstr(2, "error: failed loading color icons from ")
+            out_cstr(2, src_dir)
+            out_cstr(2, "\n")
+            return 1
+        end
+        local item_count: u32 = lctx.item_count
+        if item_count == 0 then
+            out_cstr(2, "error: no .gvec files found under ")
+            out_cstr(2, src_dir)
+            out_cstr(2, "/{symbolic,color}\n")
+            return 1
+        end
+
+        // Load aliases.toml (unless --no-aliases, or custom --src without explicit --aliases)
+        local aliases_ptr: *const u8 = nil
+        local aliases_len: u64 = 0
+        if not no_aliases and (has_aliases_flag or not has_src_flag) then
+            local al_read: i64 = io.read_entire_file(aliases_path, aliases_buf, aliases_cap)
+            if al_read >= 0 then
+                aliases_ptr = aliases_buf
+                aliases_len = al_read as u64
+            elseif has_aliases_flag then
+                out_cstr(2, "error: cannot read aliases file: ")
+                out_cstr(2, aliases_path)
+                out_cstr(2, "\n")
+                return 1
+            end
+        end
+
+        // 1. Optional core_icons.gvp (108 core icons, uncompressed)
+        if build_core then
+            local core_slices: [108]gvp2.NameSlice
+            local ncore: u32 = gvp2.fill_core_icon_names(&core_slices[0], gvp2.CORE_ICON_COUNT)
+            local core_len: u64 = 0
+            local core_stats: gvp2.Gvp2Stats
+            local cparams: gvp2.PackParams = {
+                items = items,
+                item_count = item_count,
+                compress_threshold = gvp2.COMPRESS_NONE,
+                aliases_toml = aliases_ptr,
+                aliases_len = aliases_len,
+                only_names = &core_slices[0],
+                only_count = ncore,
+                out_buf = bufs.out_buf,
+                out_cap = bufs.out_cap,
+                out_len = &core_len,
+                scratch = bufs.scratch_buf,
+                scratch_cap = bufs.scratch_cap,
+                out_stats = &core_stats,
+                ..0,
+            }
+            local t0: u64 = io.clock_monotonic_ns()
+            local cerr: u64 = gvp2.pack_gvp2(&cparams)
+            if cerr ~= gvp2.OK then
+                out_cstr(2, "error: core pack failed: ")
+                out_cstr(2, gvp2_err_name(cerr))
+                out_cstr(2, " (idx=")
+                out_u64(2, core_stats.failed_index as u64)
+                out_cstr(2, " line=")
+                out_u64(2, core_stats.diag_line as u64)
+                out_cstr(2, " col=")
+                out_u64(2, core_stats.diag_col as u64)
+                out_cstr(2, ")\n")
+                return 1
+            end
+            if io.write_entire_file_atomic(core_out, bufs.out_buf, core_len) < 0 then
+                out_cstr(2, "error: failed to write ")
+                out_cstr(2, core_out)
+                out_cstr(2, "\n")
+                return 1
+            end
+            local t1: u64 = io.clock_monotonic_ns()
+            print_pack_stats(core_out, &core_stats, t1 - t0)
+        end
+
+        // 2. Full icons.gvp (all canonical + aliases, deflate > threshold)
+        local full_len: u64 = 0
+        local full_stats: gvp2.Gvp2Stats
+        local fparams: gvp2.PackParams = {
+            items = items,
+            item_count = item_count,
+            compress_threshold = threshold,
+            aliases_toml = aliases_ptr,
+            aliases_len = aliases_len,
+            only_names = nil,
+            only_count = 0,
+            out_buf = bufs.out_buf,
+            out_cap = bufs.out_cap,
+            out_len = &full_len,
+            scratch = bufs.scratch_buf,
+            scratch_cap = bufs.scratch_cap,
+            out_stats = &full_stats,
+            ..0,
+        }
+        local tf0: u64 = io.clock_monotonic_ns()
+        local ferr: u64 = gvp2.pack_gvp2(&fparams)
+        if ferr ~= gvp2.OK then
+            out_cstr(2, "error: full pack failed: ")
+            out_cstr(2, gvp2_err_name(ferr))
+            out_cstr(2, " (idx=")
+            out_u64(2, full_stats.failed_index as u64)
+            out_cstr(2, " line=")
+            out_u64(2, full_stats.diag_line as u64)
+            out_cstr(2, " col=")
+            out_u64(2, full_stats.diag_col as u64)
+            out_cstr(2, ")\n")
+            return 1
+        end
+        if io.write_entire_file_atomic(full_out, bufs.out_buf, full_len) < 0 then
+            out_cstr(2, "error: failed to write ")
+            out_cstr(2, full_out)
+            out_cstr(2, "\n")
+            return 1
+        end
+        local tf1: u64 = io.clock_monotonic_ns()
+        print_pack_stats(full_out, &full_stats, tf1 - tf0)
+
+        local total_ms: u64 = ns_to_ms(tf1 - t_load0)
+        out_cstr(1, "[GVP2] total wall time: ")
+        out_u64(1, total_ms)
+        out_cstr(1, " ms\n")
+        return 0
+    end
+
+    // ========================================================================
+    // Subcommand: verify
+    // ========================================================================
+
+    function cmd_verify(argc: u64, argv: *const *const u8, bufs: *CliBuffers): u64
+        if argc < 3 then
+            out_cstr(2, "error: verify requires at least one .gvp path\n")
+            return 2
+        end
+        local i: u64 = 2
+        while i < argc do
+            local path: *const u8 = argv[i]
+            local t0: u64 = io.clock_monotonic_ns()
+            local n: i64 = io.read_entire_file(path, bufs.in_buf, bufs.in_cap)
+            if n < 0 then
+                out_cstr(2, "error: cannot read ")
+                out_cstr(2, path)
+                out_cstr(2, "\n")
+                return 1
+            end
+            local st: gvp2.Gvp2Stats
+            local err: u64 = gvp2.verify_gvp2(bufs.in_buf, n as u64, bufs.scratch_buf, bufs.scratch_cap, &st)
+            if err ~= gvp2.OK then
+                out_cstr(2, "FAIL ")
+                out_cstr(2, path)
+                out_cstr(2, ": ")
+                out_cstr(2, gvp2_err_name(err))
+                out_cstr(2, " (entry=")
+                out_u64(2, st.failed_index as u64)
+                if err == gvp2.ERR_BAD_GVEC then
+                    out_cstr(2, " line=")
+                    out_u64(2, st.diag_line as u64)
+                    out_cstr(2, " col=")
+                    out_u64(2, st.diag_col as u64)
+                end
+                out_cstr(2, ")\n")
+                return 1
+            end
+            local t1: u64 = io.clock_monotonic_ns()
+            out_cstr(1, "[GVP2] verified ")
+            out_cstr(1, path)
+            out_cstr(1, " (")
+            out_u64(1, st.entry_count as u64)
+            out_cstr(1, " entries, ")
+            out_u64(1, st.unique_payloads as u64)
+            out_cstr(1, " unique payloads, compressed_entries=")
+            out_u64(1, st.compressed_count as u64)
+            out_cstr(1, ", ")
+            out_u64(1, st.pack_bytes)
+            out_cstr(1, " B, CRC32C=0x")
+            out_hex32(1, st.crc32c)
+            out_cstr(1, ", sorted, all GVEC v1 valid, ")
+            out_u64(1, ns_to_ms(t1 - t0))
+            out_cstr(1, " ms)\n")
+            i += 1
+        end
+        return 0
+    end
+
+    // ========================================================================
+    // Subcommand: validate
+    // ========================================================================
+
+    function cmd_validate(argc: u64, argv: *const *const u8, bufs: *CliBuffers): u64
+        if argc < 3 then
+            out_cstr(2, "error: validate requires at least one .gvec path\n")
+            return 2
+        end
+        local failed: u64 = 0
+        local i: u64 = 2
+        while i < argc do
+            local path: *const u8 = argv[i]
+            local n: i64 = io.read_entire_file(path, bufs.in_buf, bufs.in_cap)
+            if n < 0 then
+                out_cstr(2, "FAIL ")
+                out_cstr(2, path)
+                out_cstr(2, ": cannot read file\n")
+                failed += 1
+            else
+                local diag: vec.Diagnostic
+                local err: u64 = vec.validate(bufs.in_buf, n as u64, &diag)
+                if err ~= vec.ERR_OK then
+                    out_cstr(2, "FAIL ")
+                    out_cstr(2, path)
+                    out_cstr(2, ": ")
+                    out_cstr(2, vec_err_name(err))
+                    out_cstr(2, " at line ")
+                    out_u64(2, diag.line as u64)
+                    out_cstr(2, " col ")
+                    out_u64(2, diag.column as u64)
+                    out_cstr(2, "\n")
+                    failed += 1
+                else
+                    out_cstr(1, "OK ")
+                    out_cstr(1, path)
+                    out_cstr(1, " (")
+                    out_u64(1, n as u64)
+                    out_cstr(1, " B)\n")
+                end
+            end
+            i += 1
+        end
+        if failed > 0 then return 1 end
+        return 0
+    end
+
+    // ========================================================================
+    // Subcommand: inspect
+    // ========================================================================
+
+    function cmd_inspect(argc: u64, argv: *const *const u8, bufs: *CliBuffers): u64
+        if argc ~= 3 then
+            out_cstr(2, "error: inspect requires exactly one .gvec path\n")
+            return 2
+        end
+        local path: *const u8 = argv[2]
+        local n: i64 = io.read_entire_file(path, bufs.in_buf, bufs.in_cap)
+        if n < 0 then
+            out_cstr(2, "error: cannot read ")
+            out_cstr(2, path)
+            out_cstr(2, "\n")
+            return 1
+        end
+        local diag: vec.Diagnostic
+        local verr: u64 = vec.validate(bufs.in_buf, n as u64, &diag)
+        if verr ~= vec.ERR_OK then
+            out_cstr(2, "FAIL ")
+            out_cstr(2, path)
+            out_cstr(2, ": ")
+            out_cstr(2, vec_err_name(verr))
+            out_cstr(2, " at line ")
+            out_u64(2, diag.line as u64)
+            out_cstr(2, " col ")
+            out_u64(2, diag.column as u64)
+            out_cstr(2, "\n")
+            return 1
+        end
+        local rspec: vec.RenderSpec = {
+            src_ptr = bufs.in_buf as u64,
+            src_len = n as u64,
+            out_diag = (&diag) as u64,
+            ..0,
+        }
+        local info: vec.DocumentInfo
+        local ierr: u64 = vec.inspect(&rspec, &info)
+        if ierr ~= vec.ERR_OK then
+            out_cstr(2, "FAIL inspect: ")
+            out_cstr(2, vec_err_name(ierr))
+            out_cstr(2, "\n")
+            return 1
+        end
+
+        out_cstr(1, "file: ")
+        out_cstr(1, path)
+        out_cstr(1, " (")
+        out_u64(1, n as u64)
+        out_cstr(1, " B)\n")
+
+        out_cstr(1, "canvas: ")
+        out_q16(1, info.canvas_w_q16)
+        out_cstr(1, " x ")
+        out_q16(1, info.canvas_h_q16)
+        out_cstr(1, "\n")
+
+        out_cstr(1, "hotspot: ")
+        if (info.flags & (vec.DOC_FLAG_HAS_HOTSPOT as u32)) ~= 0 then
+            out_q16(1, info.hotspot_x_q16)
+            out_cstr(1, ", ")
+            out_q16(1, info.hotspot_y_q16)
+        else
+            out_cstr(1, "none")
+        end
+        out_cstr(1, "\n")
+
+        out_cstr(1, "frames: ")
+        out_u64(1, info.frame_count as u64)
+        out_cstr(1, "\n")
+
+        out_cstr(1, "duration_ms: ")
+        out_u64(1, info.total_duration_ms as u64)
+        out_cstr(1, "\n")
+
+        out_cstr(1, "loop_mode: ")
+        if info.loop_mode == (vec.LOOP_INFINITE as u16) then
+            out_cstr(1, "infinite")
+        elseif info.loop_mode == (vec.LOOP_ONCE as u16) then
+            out_cstr(1, "once")
+        elseif info.loop_mode == (vec.LOOP_PINGPONG as u16) then
+            out_cstr(1, "pingpong")
+        elseif info.loop_mode == (vec.LOOP_COUNT as u16) then
+            out_cstr(1, "count(")
+            out_u64(1, info.loop_count as u64)
+            out_cstr(1, ")")
+        else
+            out_u64(1, info.loop_mode as u64)
+        end
+        out_cstr(1, "\n")
+
+        out_cstr(1, "animation: ")
+        local has_f: bool = (info.flags & (vec.DOC_FLAG_ANIM_FRAMES as u32)) ~= 0
+        local has_c: bool = (info.flags & (vec.DOC_FLAG_ANIM_CONTINUOUS as u32)) ~= 0
+        if has_f and has_c then
+            out_cstr(1, "frames+continuous\n")
+        elseif has_f then
+            out_cstr(1, "frames\n")
+        elseif has_c then
+            out_cstr(1, "continuous\n")
+        else
+            out_cstr(1, "static\n")
+        end
+        return 0
+    end
+
+    // ========================================================================
+    // Subcommand: render
+    // ========================================================================
+
+    function cmd_render(argc: u64, argv: *const *const u8, bufs: *CliBuffers): u64
+        if argc < 3 then
+            out_cstr(2, "error: render requires <file.gvec> -o <out.ppm> --size <N>\n")
+            return 2
+        end
+        local in_path: *const u8 = nil
+        local out_path: *const u8 = nil
+        local width: u32 = 0
+        local height: u32 = 0
+        local time_ms: u32 = 0
+        local frame_idx: u32 = vec.FRAME_AUTO as u32
+        local tint_argb: u32 = 0xFFFFFFFF
+        local flags: u32 = 0
+
+        local i: u64 = 2
+        while i < argc do
+            local arg: *const u8 = argv[i]
+            if (cstr_eq(arg, "-o") or cstr_eq(arg, "--out")) and i + 1 < argc then
+                i += 1
+                out_path = argv[i]
+            elseif cstr_eq(arg, "--size") and i + 1 < argc then
+                i += 1
+                local v, ok = parse_u64(argv[i])
+                if not ok or v == 0 or v > 2048 then
+                    out_cstr(2, "error: invalid --size (1..2048)\n")
+                    return 2
+                end
+                width = v as u32
+                height = v as u32
+            elseif cstr_eq(arg, "--width") and i + 1 < argc then
+                i += 1
+                local v, ok = parse_u64(argv[i])
+                if not ok or v == 0 or v > 2048 then
+                    out_cstr(2, "error: invalid --width (1..2048)\n")
+                    return 2
+                end
+                width = v as u32
+            elseif cstr_eq(arg, "--height") and i + 1 < argc then
+                i += 1
+                local v, ok = parse_u64(argv[i])
+                if not ok or v == 0 or v > 2048 then
+                    out_cstr(2, "error: invalid --height (1..2048)\n")
+                    return 2
+                end
+                height = v as u32
+            elseif cstr_eq(arg, "--time") and i + 1 < argc then
+                i += 1
+                local v, ok = parse_u64(argv[i])
+                if not ok then
+                    out_cstr(2, "error: invalid --time\n")
+                    return 2
+                end
+                time_ms = v as u32
+            elseif cstr_eq(arg, "--frame") and i + 1 < argc then
+                i += 1
+                local v, ok = parse_u64(argv[i])
+                if not ok then
+                    out_cstr(2, "error: invalid --frame\n")
+                    return 2
+                end
+                frame_idx = v as u32
+            elseif cstr_eq(arg, "--tint") and i + 1 < argc then
+                i += 1
+                local tv, ok = parse_hex_argb(argv[i])
+                if not ok then
+                    out_cstr(2, "error: invalid --tint hex\n")
+                    return 2
+                end
+                tint_argb = tv
+            elseif cstr_eq(arg, "--stretch") then
+                flags = flags | (vec.RENDER_STRETCH as u32)
+            elseif arg[0] ~= 45 and in_path == nil then
+                in_path = arg
+            else
+                out_cstr(2, "error: unknown render argument: ")
+                out_cstr(2, arg)
+                out_cstr(2, "\n")
+                return 2
+            end
+            i += 1
+        end
+
+        if in_path == nil or out_path == nil or width == 0 or height == 0 then
+            out_cstr(2, "error: render requires <file.gvec> -o <out.ppm> --size <N>\n")
+            return 2
+        end
+
+        local n: i64 = io.read_entire_file(in_path, bufs.in_buf, bufs.in_cap)
+        if n < 0 then
+            out_cstr(2, "error: cannot read ")
+            out_cstr(2, in_path)
+            out_cstr(2, "\n")
+            return 1
+        end
+
+        local total_px: u64 = (width as u64) * (height as u64)
+        local pix_bytes: u64 = total_px * 4
+        if pix_bytes > bufs.pool_cap then
+            out_cstr(2, "error: pixel buffer too small\n")
+            return 1
+        end
+        // Zero pixel buffer (transparent black)
+        gvp2.zero_bytes(bufs.pool_buf, pix_bytes)
+
+        local surf: blit.BlitSurface = {
+            pixels = bufs.pool_buf as u64,
+            width = width,
+            height = height,
+            stride_px = width,
+            clip_x0 = 0,
+            clip_y0 = 0,
+            clip_x1 = width as i32,
+            clip_y1 = height as i32,
+            ..0,
+        }
+        local diag: vec.Diagnostic
+        local rspec: vec.RenderSpec = {
+            src_ptr = bufs.in_buf as u64,
+            src_len = n as u64,
+            scratch_ptr = bufs.scratch_buf as u64,
+            scratch_len = bufs.scratch_cap,
+            dst_x = 0,
+            dst_y = 0,
+            dst_width = width as i32,
+            dst_height = height as i32,
+            tint_argb = tint_argb,
+            flags = flags,
+            out_diag = (&diag) as u64,
+        }
+
+        local err: u64 = vec.render_at(&surf, &rspec, time_ms, frame_idx)
+        if err ~= vec.ERR_OK then
+            out_cstr(2, "FAIL render: ")
+            out_cstr(2, vec_err_name(err))
+            out_cstr(2, " at line ")
+            out_u64(2, diag.line as u64)
+            out_cstr(2, " col ")
+            out_u64(2, diag.column as u64)
+            out_cstr(2, "\n")
+            return 1
+        end
+
+        // Format P6 binary PPM into out_buf
+        local ppm_need: u64 = 64 + total_px * 3
+        if ppm_need > bufs.out_cap then
+            out_cstr(2, "error: output buffer too small for PPM\n")
+            return 1
+        end
+        local dst: *u8 = bufs.out_buf
+        dst[0] = 80 // 'P'
+        dst[1] = 54 // '6'
+        dst[2] = 10 // '\n'
+        local pos: u64 = 3
+        pos += fmt_u64_into(&dst[pos], width as u64)
+        dst[pos] = 32 // ' '
+        pos += 1
+        pos += fmt_u64_into(&dst[pos], height as u64)
+        dst[pos] = 10
+        dst[pos + 1] = 50 // '2'
+        dst[pos + 2] = 53 // '5'
+        dst[pos + 3] = 53 // '5'
+        dst[pos + 4] = 10
+        pos += 5
+
+        local pix: *const u32 = bufs.pool_buf as *const u32
+        local p_i: u64 = 0
+        while p_i < total_px do
+            local argb: u32 = pix[p_i]
+            local a: u32 = (argb >> 24) & 0xFF
+            local r: u32 = (argb >> 16) & 0xFF
+            local g: u32 = (argb >> 8) & 0xFF
+            local b: u32 = argb & 0xFF
+            // Premultiply over black: (c * a + 128) / 255
+            local rr: u32 = r * a + 128
+            rr = (rr + (rr >> 8)) >> 8
+            local gg: u32 = g * a + 128
+            gg = (gg + (gg >> 8)) >> 8
+            local bb: u32 = b * a + 128
+            bb = (bb + (bb >> 8)) >> 8
+            dst[pos] = rr as u8
+            dst[pos + 1] = gg as u8
+            dst[pos + 2] = bb as u8
+            pos += 3
+            p_i += 1
+        end
+
+        if io.write_entire_file(out_path, dst, pos) < 0 then
+            out_cstr(2, "error: failed to write ")
+            out_cstr(2, out_path)
+            out_cstr(2, "\n")
+            return 1
+        end
+
+        out_cstr(1, "[GVEC] rendered ")
+        out_cstr(1, in_path)
+        out_cstr(1, " -> ")
+        out_cstr(1, out_path)
+        out_cstr(1, " (")
+        out_u64(1, width as u64)
+        out_cstr(1, "x")
+        out_u64(1, height as u64)
+        out_cstr(1, ", ")
+        out_u64(1, pos)
+        out_cstr(1, " B)\n")
+        return 0
+    end
+
+    // ========================================================================
+    // Main CLI Dispatcher
+    // ========================================================================
+
+    export function run_cli(argc: u64, argv: *const *const u8, bufs: *CliBuffers): u64
+        if argc < 2 then
+            print_usage(2)
+            return 2
+        end
+        local cmd: *const u8 = argv[1]
+        if cstr_eq(cmd, "pack") then
+            return cmd_pack(argc, argv, bufs)
+        elseif cstr_eq(cmd, "verify") then
+            return cmd_verify(argc, argv, bufs)
+        elseif cstr_eq(cmd, "validate") then
+            return cmd_validate(argc, argv, bufs)
+        elseif cstr_eq(cmd, "inspect") then
+            return cmd_inspect(argc, argv, bufs)
+        elseif cstr_eq(cmd, "render") then
+            return cmd_render(argc, argv, bufs)
+        elseif cstr_eq(cmd, "--help") or cstr_eq(cmd, "-h") then
+            print_usage(1)
+            return 0
+        end
+        out_cstr(2, "error: unknown command: ")
+        out_cstr(2, cmd)
+        out_cstr(2, "\n")
+        print_usage(2)
+        return 2
+    end
+
+end
